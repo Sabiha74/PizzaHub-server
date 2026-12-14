@@ -6,9 +6,25 @@ import { jwt } from "better-auth/plugins";
 
 export const mongoUri = process.env.MONGODB_URI || process.env.MONGO_URI;
 
+if (!mongoUri) {
+  throw new Error(
+    "MongoDB URI is not configured: set MONGODB_URI (or MONGO_URI) in server/.env"
+  );
+}
+
 const client = new MongoClient(mongoUri);
 
-await client.connect();
+try {
+  await client.connect();
+} catch (error) {
+  console.error(
+    "MongoDB connection for Better Auth failed. Check MONGODB_URI, Atlas network access and DNS:"
+  );
+  console.error(error.message);
+  throw error;
+}
+
+export const mongoClient = client;
 
 const db = client.db();
 

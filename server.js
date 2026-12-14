@@ -3,8 +3,9 @@ import express from "express";
 import cors from "cors";
 import { toNodeHandler } from "better-auth/node";
 
+import mongoose from "mongoose";
 import connectDB from "./config/db.js";
-import { auth } from "./config/auth.js";
+import { auth, mongoClient } from "./config/auth.js";
 import menuRoutes from "./routes/menuRoutes.js";
 import orderRoutes from "./routes/orderRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
@@ -46,14 +47,75 @@ app.use("/api/subscriptions", subscriptionRoutes);
 app.use("/api/upload", uploadRoutes);
 app.use("/api/stats", statsRoutes);
 
+// JSON 404 for unknown API routes
+app.use("/api", (req, res) => {
+  res.status(404).json({ message: "API route not found" });
+});
+
+// Central JSON error handler: catches Express 5 async rejections (e.g. stats
+// controllers), multer upload errors and JSON body-parse failures instead of
+// falling through to Express's default HTML error page.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  console.error("Request error:", err.message);
+  if (res.headersSent) return next(err);
+  const status = err.status || err.statusCode || 500;
+  return res.status(status).json({
+    message: status >= 500 ? "Internal server error" : err.message,
+  });
+});
+
 const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   await connectDB();
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`PizzaHub Server running on port ${PORT}`);
   });
+
+  // Handle listen errors (e.g. EADDRINUSE from a stale duplicate process)
+  // with a clear message instead of an unhandled 'error' crash.
+  server.on("error", (error) => {
+    if (error.code === "EADDRINUSE") {
+      console.error(
+        `Port ${PORT} is already in use. Stop the other PizzaHub server process and try again.`
+      );
+    } else {
+      console.error("HTTP server error:", error.message);
+    }
+    process.exit(1);
+  });
+
+  return server;
 };
 
-startServer();
+let httpServer;
+
+const shutdown = async (signal) => {
+  console.log(`${signal} received, shutting down PizzaHub server...`);
+  try {
+    if (httpServer) {
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
+    await mongoose.disconnect();
+    await mongoClient.close();
+    console.log("Connections closed. Shutdown complete.");
+    process.exit(0);
+  } catch (error) {
+    console.error("Error during shutdown:", error.message);
+    process.exit(1);
+  }
+};
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+startServer()
+  .then((server) => {
+    httpServer = server;
+  })
+  .catch((error) => {
+    console.error("Failed to start PizzaHub server:", error.message);
+    process.exit(1);
+  });
