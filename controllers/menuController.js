@@ -1,7 +1,7 @@
 import { z } from "zod";
 import MenuItem, { MENU_CATEGORIES } from "../models/MenuItem.js";
 import User from "../models/User.js";
-import { FREE_ACTIVE_ITEM_LIMIT, isPremiumActive, toPublicUser } from "../utils/subscription.js";
+import { isPremiumActive, toPublicUser } from "../utils/subscription.js";
 
 const itemSchema = z.object({
   itemName: z.string().trim().min(2).max(120),
@@ -18,13 +18,20 @@ export async function countActiveItems(vendorId, excludeId) {
   return MenuItem.countDocuments(filter);
 }
 
+export const PREMIUM_REQUIRED_MESSAGE =
+  "A Premium subscription is required to create menu items. Please upgrade to Premium to continue.";
+
+/**
+ * Premium gate. `vendor` always comes from the database (loaded fresh by the
+ * auth middleware from the verified JWT/session — never from the request
+ * body), and an expired premium subscription counts as inactive.
+ */
+export function premiumRequiredError(vendor) {
+  return isPremiumActive(vendor) ? null : PREMIUM_REQUIRED_MESSAGE;
+}
+
 export async function assertCanActivate(vendor) {
-  if (isPremiumActive(vendor)) return null;
-  const active = await countActiveItems(vendor.id || vendor._id);
-  if (active >= FREE_ACTIVE_ITEM_LIMIT) {
-    return `Free plan allows a maximum of ${FREE_ACTIVE_ITEM_LIMIT} active menu items. Upgrade to Premium to publish more.`;
-  }
-  return null;
+  return premiumRequiredError(vendor);
 }
 
 async function attachVendor(items) {
@@ -103,9 +110,16 @@ export async function getMenuItem(req, res) {
   }
 }
 
-// POST /api/menu-items (vendor) — always starts as `pending`
+// POST /api/menu-items (vendor, active Premium only) — always starts as `pending`
 export async function createMenuItem(req, res) {
   try {
+    // Backend enforcement: only vendors with an active Premium subscription
+    // (checked against the DB-loaded user, expiry included) may create items.
+    const premiumError = premiumRequiredError(req.user);
+    if (premiumError) {
+      return res.status(403).json({ message: premiumError, upgradeRequired: true });
+    }
+
     const parsed = itemSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ message: "Validation failed", errors: parsed.error.issues.map((i) => i.message) });

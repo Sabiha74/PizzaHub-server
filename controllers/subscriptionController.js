@@ -74,16 +74,27 @@ export async function createCheckoutSession(req, res) {
   }
 }
 
+function periodEndOf(subscription) {
+  return subscription?.current_period_end || subscription?.items?.data?.[0]?.current_period_end || null;
+}
+
 async function activatePremium(vendorId, subscriptionId, sessionId) {
   const vendor = await User.findById(vendorId);
   if (!vendor) return;
+
+  // Idempotency: Stripe may deliver the same event more than once. If this
+  // session's transaction is already paid and Premium is active, do nothing.
+  if (sessionId) {
+    const existing = await Transaction.findOne({ stripeSessionId: sessionId }).lean();
+    if (existing?.status === "paid" && isPremiumActive(vendor)) return;
+  }
 
   let expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
   if (subscriptionId) {
     try {
       const stripe = getStripe();
       const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-      const periodEnd = subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end;
+      const periodEnd = periodEndOf(subscription);
       if (periodEnd) expiresAt = new Date(periodEnd * 1000);
     } catch {
       // Fall back to the 30-day estimate; the DB stays the source of truth.
@@ -103,11 +114,43 @@ async function activatePremium(vendorId, subscriptionId, sessionId) {
   }
 }
 
+const TERMINAL_SUBSCRIPTION_STATUSES = ["canceled", "unpaid", "incomplete_expired"];
+
+/** Syncs a vendor's plan from a Stripe subscription object (updated/deleted events). */
+async function syncSubscription(subscription) {
+  const vendorId = subscription.metadata?.vendorId;
+  if (!vendorId || !TERMINAL_SUBSCRIPTION_STATUSES.includes(subscription.status) && subscription.status !== "active" && subscription.status !== "trialing") {
+    // Unknown/other statuses (past_due, incomplete, paused…) leave the DB
+    // untouched here; subscriptionPlan expiry is also computed from the date.
+    if (!vendorId) return;
+    if (!TERMINAL_SUBSCRIPTION_STATUSES.includes(subscription.status)) return;
+  }
+
+  if (TERMINAL_SUBSCRIPTION_STATUSES.includes(subscription.status)) {
+    await User.findByIdAndUpdate(vendorId, { subscriptionPlan: "free", subscriptionExpiresAt: null });
+    return;
+  }
+
+  const periodEnd = periodEndOf(subscription);
+  await User.findByIdAndUpdate(vendorId, {
+    subscriptionPlan: "premium",
+    ...(periodEnd ? { subscriptionExpiresAt: new Date(periodEnd * 1000) } : {}),
+  });
+}
+
 // POST /api/stripe/webhook — raw-body route, signature-verified. This (not the
 // browser redirect) is the only path that activates Premium.
 export async function handleStripeWebhook(req, res) {
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
-  if (!secret) return res.status(400).json({ message: "Webhook secret is not configured" });
+  if (!secret) {
+    // Without this, Premium can never activate — the browser success page is
+    // NOT trusted, only this verified webhook updates the database.
+    console.error(
+      "Stripe webhook rejected: STRIPE_WEBHOOK_SECRET is not configured in server/.env. " +
+        "Create a webhook endpoint for /api/stripe/webhook in the Stripe Dashboard (or use `stripe listen --forward-to localhost:5000/api/stripe/webhook`) and set its signing secret."
+    );
+    return res.status(400).json({ message: "Webhook secret is not configured" });
+  }
 
   let stripe;
   let event;
@@ -122,14 +165,21 @@ export async function handleStripeWebhook(req, res) {
   try {
     if (event.type === "checkout.session.completed") {
       const session = event.data.object;
-      const vendorId = session.metadata?.vendorId;
-      if (vendorId) await activatePremium(vendorId, session.subscription, session.id);
-    } else if (event.type === "customer.subscription.deleted") {
-      const subscription = event.data.object;
-      const vendorId = subscription.metadata?.vendorId;
-      if (vendorId) {
-        await User.findByIdAndUpdate(vendorId, { subscriptionPlan: "free", subscriptionExpiresAt: null });
+      // Never activate on an unpaid session.
+      if (session.payment_status && session.payment_status !== "paid") return res.json({ received: true });
+      let vendorId = session.metadata?.vendorId;
+      // Fallback: identify the vendor via the subscription's metadata.
+      if (!vendorId && session.subscription) {
+        try {
+          const subscription = await getStripe().subscriptions.retrieve(session.subscription);
+          vendorId = subscription.metadata?.vendorId;
+        } catch {
+          // activatePremium no-ops without a vendorId.
+        }
       }
+      if (vendorId) await activatePremium(vendorId, session.subscription, session.id);
+    } else if (event.type === "customer.subscription.deleted" || event.type === "customer.subscription.updated") {
+      await syncSubscription(event.data.object);
     } else if (event.type === "checkout.session.expired") {
       const session = event.data.object;
       if (session.id) {
