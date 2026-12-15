@@ -5,7 +5,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import mongoose from "mongoose";
 import connectDB from "./config/db.js";
-import { auth, mongoClient } from "./config/auth.js";
+import { auth, mongoClient, trustedOrigins } from "./config/auth.js";
 import menuRoutes from "./routes/menuRoutes.js";
 import orderRoutes from "./routes/orderRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
@@ -16,15 +16,18 @@ import { handleStripeWebhook } from "./controllers/subscriptionController.js";
 
 const app = express();
 
-const allowedOrigins = [
-  process.env.CLIENT_URL || "http://localhost:3000",
-  "http://localhost:3000",
-  "http://127.0.0.1:3000",
-];
+// CORS uses the exact same allowlist as Better Auth trustedOrigins
+// (production frontend, localhost dev origins, plus any exact origins
+// configured via CLIENT_URL in the server environment). There is no
+// vercel.app wildcard: to allow a Vercel preview deployment, add
+// its exact origin to CLIENT_URL (see server/.env.example).
+const allowedOrigins = trustedOrigins;
+
+const isAllowedOrigin = (origin) => !origin || allowedOrigins.includes(origin);
 
 app.use(
   cors({
-    origin: allowedOrigins,
+    origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
     credentials: true,
   })
 );

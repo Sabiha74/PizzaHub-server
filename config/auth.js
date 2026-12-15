@@ -28,6 +28,38 @@ export const mongoClient = client;
 
 const db = client.db();
 
+// CLIENT_URL may hold one or more comma-separated frontend origins
+// (local dev + deployed Vercel frontend). Only exact origins are ever
+// trusted — there is intentionally no vercel.app wildcard: to let a
+// Vercel preview deployment use auth, list its exact origin in
+// CLIENT_URL on the server (e.g. https://<preview>.vercel.app).
+// The deployed production frontend is always trusted so auth works
+// even if the Render env var lags behind.
+const envOrigins = (process.env.CLIENT_URL || "")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
+export const PRODUCTION_FRONTEND_URL =
+  "https://pizza-hub-client-gamma.vercel.app";
+
+export const trustedOrigins = [
+  ...new Set([
+    ...envOrigins,
+    PRODUCTION_FRONTEND_URL,
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+  ]),
+];
+
+// OAuth (redirect-based) auth errors land here with a machine-readable
+// ?error=<code> appended by Better Auth — never a code, token, secret
+// or stack trace. Email/password failures are JSON API responses, not
+// redirects, and are surfaced by the frontend from the response body.
+const authErrorURL = `${PRODUCTION_FRONTEND_URL}/sign-in`;
+
+const isHttpsBaseUrl = (process.env.BETTER_AUTH_URL || "").startsWith("https://");
+
 export const auth = betterAuth({
   database: mongodbAdapter(db, {
     client,
@@ -105,9 +137,22 @@ export const auth = betterAuth({
 
   baseURL: process.env.BETTER_AUTH_URL,
 
-  trustedOrigins: [
-    process.env.CLIENT_URL || "http://localhost:3000",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-  ],
+  onAPIError: {
+    // Redirect-based (Google OAuth) errors go to the frontend sign-in
+    // page instead of the backend origin. Do not set `throw`: JSON API
+    // errors (email/password) must keep returning JSON responses.
+    errorURL: authErrorURL,
+  },
+
+  trustedOrigins,
+
+  advanced: {
+    // Production frontend (vercel.app) and backend (onrender.com) are
+    // cross-site: session cookies must be SameSite=None; Secure to be
+    // stored/sent on credentialed fetch requests. Local http dev keeps
+    // the defaults.
+    ...(isHttpsBaseUrl
+      ? { defaultCookieAttributes: { sameSite: "none", secure: true } }
+      : {}),
+  },
 });
